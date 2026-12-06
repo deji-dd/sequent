@@ -145,7 +145,7 @@ TEST_DATABASE_URL=postgres://sequent_user:...@localhost:5432/sequent_db bun run 
 
 ## Deployment
 
-The repository includes a multi-stage Bun `Dockerfile` (using a Bun 1.4.4 image) and a `docker-compose.yml` with host PostgreSQL socket volumes:
+The repository includes a multi-stage Bun `Dockerfile` (using a Bun 1.4.5 image) and a `docker-compose.yml` with host PostgreSQL socket volumes:
 
 ```bash
 docker compose up -d --build

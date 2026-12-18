@@ -4,7 +4,7 @@
   "description": "Event-sourced distributed workflow engine and visual execution debugger with deterministic replay, worker fencing, and saga compensation",
   "main": "src/index.ts",
   "type": "module",
-  "packageManager": "bun@1.4.5",
+  "packageManager": "bun@1.5.0",
   "scripts": {
     "dev": "NODE_ENV=development bun --env-file=.env.development --watch src/index.ts",
     "dev:ui": "NODE_ENV=development vite",

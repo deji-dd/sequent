@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 
+import { apiFetch } from '../lib/auth';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Card, CardContent } from './ui/card';
@@ -73,7 +74,7 @@ export function PastTestsModal({
   const fetchExecutions = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/executions?limit=100');
+      const res = await apiFetch('/api/executions?limit=100');
       if (res.ok) {
         const data = await res.json();
         setExecutions(data);

@@ -1,14 +1,22 @@
 import type { EventRecord, TelemetryFrame, WorkflowStatus } from './types';
 
 export class TelemetryBroadcaster {
-  private sockets = new Set<any>();
+  // Elysia passes a fresh ElysiaWS wrapper to `open` and `close` for the same
+  // connection. Key by the stable per-connection socket id so removing a
+  // closed socket (and broadcast failure eviction) actually matches the entry
+  // added at open time.
+  private sockets = new Map<unknown, any>();
+
+  private socketKey(ws: any): unknown {
+    return typeof ws?.id === 'string' ? ws.id : ws;
+  }
 
   addSocket(ws: any) {
-    this.sockets.add(ws);
+    this.sockets.set(this.socketKey(ws), ws);
   }
 
   removeSocket(ws: any) {
-    this.sockets.delete(ws);
+    this.sockets.delete(this.socketKey(ws));
   }
 
   getSocketCount(): number {
@@ -21,11 +29,11 @@ export class TelemetryBroadcaster {
       data: frame,
     });
 
-    for (const ws of this.sockets) {
+    for (const [key, ws] of this.sockets) {
       try {
         ws.send(payload);
       } catch {
-        this.sockets.delete(ws);
+        this.sockets.delete(key);
       }
     }
   }
@@ -36,11 +44,11 @@ export class TelemetryBroadcaster {
       data: event,
     });
 
-    for (const ws of this.sockets) {
+    for (const [key, ws] of this.sockets) {
       try {
         ws.send(payload);
       } catch {
-        this.sockets.delete(ws);
+        this.sockets.delete(key);
       }
     }
   }
@@ -51,11 +59,11 @@ export class TelemetryBroadcaster {
       data: { executionId, status },
     });
 
-    for (const ws of this.sockets) {
+    for (const [key, ws] of this.sockets) {
       try {
         ws.send(payload);
       } catch {
-        this.sockets.delete(ws);
+        this.sockets.delete(key);
       }
     }
   }

@@ -78,7 +78,7 @@ bun install
 
 ```bash
 cp .env.example .env.development
-# edit PostgreSQL credentials if you want persistence
+# set SEQUENT_API_TOKEN (e.g. openssl rand -hex 32) and PostgreSQL credentials
 ```
 
 ### 3. Run in development
@@ -125,10 +125,38 @@ TEST_DATABASE_URL=postgres://sequent_user:...@localhost:5432/sequent_db bun run 
 | Variable                      | Purpose                                                                                  |
 | ----------------------------- | ---------------------------------------------------------------------------------------- |
 | `PORT`                        | API port (default `3003`)                                                                |
+| `SEQUENT_API_TOKEN`           | **Required.** Shared bearer token for all `/api/*` routes and `/ws`; unset = fail closed |
 | `POSTGRES_*` / `DATABASE_URL` | PostgreSQL connection; without them the engine uses in-memory persistence in development |
 | `CORS_ORIGIN`                 | Comma-separated allowed origins; unset is permissive for local development               |
 | `EXECUTION_RETENTION_MS`      | How long terminal executions stay in memory for inspection (default `60000`)             |
 | `MAX_TRACKED_EXECUTIONS`      | Cap on in-memory execution records (default `200`)                                       |
+
+---
+
+## Authentication
+
+Every `/api/*` route (including `/api/health` and unknown API paths) and the `/ws`
+telemetry socket requires the shared token from `SEQUENT_API_TOKEN`. If the variable
+is unset, empty, or whitespace-only, Sequent fails closed: API requests get
+`503 {"code":"auth_not_configured"}` and WebSocket upgrades are refused. Missing or
+wrong credentials get `401 {"code":"unauthorized"}`.
+
+- **HTTP API**: send `Authorization: Bearer <token>`. The token is compared in
+  constant time (SHA-256 digests plus `timingSafeEqual`), and is never accepted from
+  a query parameter.
+- **WebSocket**: browser clients cannot set an `Authorization` header on a
+  handshake, so the UI offers the token as a subprotocol:
+  `new WebSocket(url, ['sequent.auth.' + base64url(token)])`. The server validates it
+  and echoes the selected subprotocol on the `101` response. This keeps the token
+  out of URLs, access logs, and browser history. Non-browser clients may instead
+  send the normal `Authorization: Bearer` header.
+- **Healthcheck**: `/api/health` is protected like every other API route. The
+  Dockerfile and compose healthchecks send `Authorization: Bearer $SEQUENT_API_TOKEN`.
+- **UI token gate**: static assets and the SPA shell are public (they contain no
+  secret). The UI prompts for the token, verifies it against the API, and keeps it
+  in this browser's `localStorage` only. It is sent as an `Authorization` header
+  (or WS subprotocol) and is never embedded in the HTML/JS bundle. A `401` locks
+  the dashboard and clears the rejected token so it can be re-entered.
 
 ---
 
@@ -148,8 +176,14 @@ TEST_DATABASE_URL=postgres://sequent_user:...@localhost:5432/sequent_db bun run 
 The repository includes a multi-stage Bun `Dockerfile` (using a Bun 1.5.0 image) and a `docker-compose.yml` with host PostgreSQL socket volumes:
 
 ```bash
+export SEQUENT_API_TOKEN="$(openssl rand -hex 32)"   # also put this in .env
 docker compose up -d --build
 ```
+
+The published port is bound to `127.0.0.1` (`127.0.0.1:${SEQUENT_PORT:-3003}:3003`) so
+the control plane is only reachable through cloudflared/Cloudflare Tunnel or from the
+host itself, never directly on the origin IP. The compose service passes
+`SEQUENT_API_TOKEN` into the container and the healthcheck authenticates with it.
 
 The GitHub Actions workflow `.github/workflows/deploy.yml` validates, builds, and deploys to `/opt/sequent` on `dejis-cloud`. A separate `.github/workflows/ci.yml` runs `bun check`, `format:check`, tests, and the frontend build on pushes and pull requests.
 

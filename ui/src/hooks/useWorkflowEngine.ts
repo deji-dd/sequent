@@ -7,8 +7,10 @@ import type {
   WorkflowDefinition,
   WorkflowStatus,
 } from '@core/types';
+import { encodeWsAuthProtocol } from '@core/ws-auth-protocol';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { apiFetch, getStoredApiToken } from '../lib/auth';
 import { isMessageForActiveExecution } from '../lib/telemetry';
 
 const EMPTY_METRICS = {
@@ -81,7 +83,7 @@ export function useWorkflowEngine() {
   // Fetch available workflows (stable: no selectedWorkflow dependency)
   const fetchWorkflows = useCallback(async () => {
     try {
-      const res = await fetch('/api/workflows');
+      const res = await apiFetch('/api/workflows');
       if (res.ok) {
         const list: WorkflowDefinition[] = await res.json();
         setWorkflows(list);
@@ -112,7 +114,11 @@ export function useWorkflowEngine() {
 
     function connect() {
       if (!shouldReconnect) return;
-      ws = new WebSocket(wsUrl);
+      // Authenticate with a subprotocol (never a query parameter, which leaks
+      // into URL logs). The server echoes the protocol on the 101 response.
+      const token = getStoredApiToken();
+      if (!token) return;
+      ws = new WebSocket(wsUrl, [encodeWsAuthProtocol(token)]);
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -190,7 +196,7 @@ export function useWorkflowEngine() {
   // (or before the WebSocket connected) are not lost.
   const backfillEvents = useCallback(async (executionId: string) => {
     try {
-      const res = await fetch(`/api/executions/${executionId}/events`);
+      const res = await apiFetch(`/api/executions/${executionId}/events`);
       if (res.ok) {
         const eventList: EventRecord[] = await res.json();
         setEvents((prev) => {
@@ -208,7 +214,7 @@ export function useWorkflowEngine() {
   // before the trigger response assigned the active execution id.
   const refreshExecution = useCallback(async (executionId: string) => {
     try {
-      const res = await fetch(`/api/executions/${executionId}`);
+      const res = await apiFetch(`/api/executions/${executionId}`);
       if (!res.ok) return;
       const exec = await res.json();
       setWorkflowStatus(exec.status);
@@ -243,7 +249,7 @@ export function useWorkflowEngine() {
     setActiveChaosConfig(chaosConfig || null);
 
     try {
-      const res = await fetch(`/api/workflows/${targetDef.id}/trigger`, {
+      const res = await apiFetch(`/api/workflows/${targetDef.id}/trigger`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -268,18 +274,18 @@ export function useWorkflowEngine() {
   const loadExecution = async (executionId: string) => {
     try {
       // 1. Fetch execution record
-      const execRes = await fetch(`/api/executions/${executionId}`);
+      const execRes = await apiFetch(`/api/executions/${executionId}`);
       if (!execRes.ok) throw new Error('Failed to load execution');
       const exec = await execRes.json();
 
       // 2. Fetch all events
-      const eventsRes = await fetch(`/api/executions/${executionId}/events`);
+      const eventsRes = await apiFetch(`/api/executions/${executionId}/events`);
       const eventList: EventRecord[] = eventsRes.ok ? await eventsRes.json() : [];
 
       // 3. Ensure corresponding workflow is selected
       let targetWorkflow = workflows.find((w) => w.id === exec.workflowDefinitionId);
       if (!targetWorkflow) {
-        const defRes = await fetch(`/api/workflows/${exec.workflowDefinitionId}`);
+        const defRes = await apiFetch(`/api/workflows/${exec.workflowDefinitionId}`);
         if (defRes.ok) {
           targetWorkflow = await defRes.json();
         }
@@ -340,7 +346,9 @@ export function useWorkflowEngine() {
     setTimeTravelSequence(seq);
 
     try {
-      const res = await fetch(`/api/executions/${activeExecutionId}/time-travel?sequenceId=${seq}`);
+      const res = await apiFetch(
+        `/api/executions/${activeExecutionId}/time-travel?sequenceId=${seq}`
+      );
       if (res.ok) {
         const data = await res.json();
         setTimeTravelData({
@@ -364,7 +372,7 @@ export function useWorkflowEngine() {
     async (nodeId: string) => {
       if (!activeExecutionId) return;
       try {
-        const res = await fetch(`/api/executions/${activeExecutionId}/simulate-zombie`, {
+        const res = await apiFetch(`/api/executions/${activeExecutionId}/simulate-zombie`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ nodeId }),
@@ -380,7 +388,7 @@ export function useWorkflowEngine() {
   const triggerSimulatedCrash = useCallback(async () => {
     if (!activeExecutionId) return;
     try {
-      const res = await fetch(`/api/executions/${activeExecutionId}/simulate-crash`, {
+      const res = await apiFetch(`/api/executions/${activeExecutionId}/simulate-crash`, {
         method: 'POST',
       });
       return await res.json();

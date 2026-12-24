@@ -7,19 +7,34 @@ services:
     container_name: sequent
     restart: unless-stopped
     ports:
-      - '${SEQUENT_PORT:-3003}:3003'
+      # Loopback only: Cloudflare Tunnel (cloudflared on the host) reaches this
+      # port, but the origin IP no longer exposes the control plane directly.
+      - '127.0.0.1:${SEQUENT_PORT:-3003}:3003'
     environment:
       PORT: 3003
       NODE_ENV: production
+      # Required shared token for every /api/* route and /ws. The app fails
+      # closed (503/401) if it is unset; compose also refuses to start without
+      # it. Set a long random value in /opt/sequent/.env.
+      SEQUENT_API_TOKEN: ${SEQUENT_API_TOKEN:?SEQUENT_API_TOKEN is required}
       POSTGRES_HOST: /var/run/postgresql
       POSTGRES_DB: ${POSTGRES_DB:-sequent_db}
       POSTGRES_USER: ${POSTGRES_USER:-sequent_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    # gid 999 is the postgres/Redis socket group: the infra hardening sets the
+    # shared Postgres socket dir to root:999 mode 0770, and this container runs
+    # as the non-root `bun` user, so it needs supplementary group access.
+    group_add:
+      - '999'
     volumes:
       # Host socket directories mounted for low-latency IPC
       - /var/run/postgres-sockets:/var/run/postgresql
     healthcheck:
-      test: ['CMD-SHELL', 'curl -f http://127.0.0.1:3003/api/health || exit 1']
+      test:
+        [
+          'CMD-SHELL',
+          'curl -fsS -H "Authorization: Bearer $${SEQUENT_API_TOKEN}" http://127.0.0.1:3003/api/health || exit 1',
+        ]
       interval: 60s
       timeout: 5s
       retries: 3

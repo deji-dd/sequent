@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 
 import { DagCanvas } from './components/DagCanvas';
 import { EventLogViewer } from './components/EventLogViewer';
@@ -8,14 +8,64 @@ import { PoisonPillModal } from './components/PoisonPillModal';
 import { SimulationPanel } from './components/SimulationPanel';
 import { TestConfigurationModal } from './components/TestConfigurationModal';
 import { TimeTravelSlider } from './components/TimeTravelSlider';
+import { TokenGate } from './components/TokenGate';
 import { Badge } from './components/ui/badge';
 import { Button } from './components/ui/button';
 import { WorkerPoolViewer } from './components/WorkerPoolViewer';
 import { useTheme } from './hooks/useTheme';
 import { useWorkflowEngine } from './hooks/useWorkflowEngine';
+import {
+  AUTH_FAILURE_EVENT,
+  type AuthFailureDetail,
+  clearStoredApiToken,
+  getStoredApiToken,
+  storeApiToken,
+} from './lib/auth';
 
 export function App() {
   const { isDark, toggleTheme } = useTheme();
+  const [token, setToken] = useState<string | null>(() => getStoredApiToken());
+  const [gateNotice, setGateNotice] = useState<string | null>(null);
+
+  // Any API/WS call that comes back unauthenticated locks the dashboard and
+  // clears the rejected token so the operator can enter the current one.
+  useEffect(() => {
+    const handleAuthFailure = (event: Event) => {
+      const detail = (event as CustomEvent<AuthFailureDetail | undefined>).detail;
+      clearStoredApiToken();
+      setToken(null);
+      setGateNotice(
+        detail?.reason === 'not_configured'
+          ? 'The server has no SEQUENT_API_TOKEN configured yet. Ask the operator to set it, then try again.'
+          : 'Your access token is missing or no longer valid. Enter a valid token to continue.'
+      );
+    };
+    window.addEventListener(AUTH_FAILURE_EVENT, handleAuthFailure);
+    return () => window.removeEventListener(AUTH_FAILURE_EVENT, handleAuthFailure);
+  }, []);
+
+  if (!token) {
+    return (
+      <TokenGate
+        notice={gateNotice}
+        onAuthenticated={(nextToken) => {
+          storeApiToken(nextToken);
+          setGateNotice(null);
+          setToken(nextToken);
+        }}
+      />
+    );
+  }
+
+  return <Dashboard isDark={isDark} onToggleTheme={toggleTheme} />;
+}
+
+interface DashboardProps {
+  isDark: boolean;
+  onToggleTheme: () => void;
+}
+
+function Dashboard({ isDark, onToggleTheme }: DashboardProps) {
   const {
     workflows,
     selectedWorkflow,
@@ -59,7 +109,7 @@ export function App() {
         workflowStatus={workflowStatus}
         activeExecutionId={activeExecutionId}
         isDark={isDark}
-        onToggleTheme={toggleTheme}
+        onToggleTheme={onToggleTheme}
         onTriggerExecution={() => triggerWorkflow()}
         onOpenPoisonPillModal={() => setIsPoisonPillOpen(true)}
         onOpenTestConfigModal={() => setIsTestConfigOpen(true)}

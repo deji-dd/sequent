@@ -18,3 +18,30 @@ export async function waitFor(
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+/** Token configured for the test process (set in test/support/preload.ts). */
+export function getTestApiToken(): string {
+  const token = process.env.SEQUENT_API_TOKEN;
+  if (!token) {
+    throw new Error('SEQUENT_API_TOKEN must be set for tests (see test/support/preload.ts)');
+  }
+  return token;
+}
+
+export function authHeaders(): Record<string, string> {
+  return { Authorization: `Bearer ${getTestApiToken()}` };
+}
+
+/**
+ * Builds a request that carries the shared Bearer token, mirroring a real API
+ * client. `init.headers` are preserved.
+ */
+export function authedRequest(
+  pathname: string,
+  init: RequestInit = {},
+  baseUrl = 'http://localhost:3003'
+): Request {
+  const headers = new Headers(init.headers);
+  headers.set('Authorization', `Bearer ${getTestApiToken()}`);
+  return new Request(`${baseUrl}${pathname}`, { ...init, headers });
+}

@@ -40,6 +40,6 @@ USER bun
 EXPOSE 3003
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD curl -f http://127.0.0.1:3003/api/health || exit 1
+  CMD curl -fsS -H "Authorization: Bearer ${SEQUENT_API_TOKEN}" http://127.0.0.1:3003/api/health || exit 1
 
 CMD ["bun", "run", "src/index.ts"]

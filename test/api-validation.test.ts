@@ -2,9 +2,10 @@ import { beforeAll, describe, expect, it } from 'bun:test';
 
 import { workflowRepository } from '../src/db/repository';
 import { app, ready } from '../src/index';
+import { authedRequest } from './support/helpers';
 
 async function request(pathname: string, init?: RequestInit) {
-  return app.handle(new Request(`http://localhost:3003${pathname}`, init));
+  return app.handle(authedRequest(pathname, init));
 }
 
 describe('API validation and status codes', () => {

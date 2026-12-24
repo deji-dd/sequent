@@ -5,6 +5,7 @@ import { cors } from '@elysiajs/cors';
 import { staticPlugin } from '@elysiajs/static';
 import { Elysia } from 'elysia';
 
+import { authorizeRequest } from './auth';
 import { CrashRecoveryCoordinator } from './core/crash-recovery';
 import { DAGCompilationError, DAGCompiler } from './core/dag-compiler';
 import { PoisonPillResolutionError } from './core/errors';
@@ -13,6 +14,7 @@ import { PRESET_WORKFLOWS } from './core/presets';
 import { projectEvents } from './core/replay';
 import { telemetryBroadcaster } from './core/telemetry';
 import type { ChaosConfig, WorkflowDefinition } from './core/types';
+import { parseWsAuthProtocolHeader } from './core/ws-auth-protocol';
 import { closeDb, initDb, isDbConnected, pingDb } from './db';
 import { workflowRepository } from './db/repository';
 
@@ -97,6 +99,24 @@ export const app = new Elysia()
         : process.env.NODE_ENV !== 'production',
     })
   )
+  // Default-deny authentication for every /api/* route and the /ws socket.
+  // Registered after CORS so preflight/error responses still receive CORS
+  // headers, and before all handlers (including the static/SPA fallback) so a
+  // future route cannot be added without the guard. Credential-less CORS
+  // preflights are answered by the CORS plugin and never reach a handler.
+  .onRequest(({ request, set }) => {
+    if (request.method === 'OPTIONS' && request.headers.has('access-control-request-method')) {
+      return;
+    }
+
+    const auth = authorizeRequest(request);
+    if (auth.ok) return;
+
+    set.status = auth.status;
+    set.headers['cache-control'] = 'no-store';
+    if (auth.status === 401) set.headers['www-authenticate'] = 'Bearer realm="sequent"';
+    return { error: auth.message, code: auth.code };
+  })
 
   // Health and System Diagnostics
   .get('/api/health', async () => ({
@@ -324,6 +344,14 @@ export const app = new Elysia()
 
   // Real-Time WebSocket Telemetry
   .ws('/ws', {
+    // Echo the validated auth subprotocol on the 101 response (RFC 6455
+    // requires the server to select one of the client's offered protocols).
+    upgrade(context) {
+      const protocol = parseWsAuthProtocolHeader(
+        context.request.headers.get('sec-websocket-protocol')
+      )?.protocol;
+      if (protocol) context.set.headers['sec-websocket-protocol'] = protocol;
+    },
     open(ws) {
       telemetryBroadcaster.addSocket(ws);
       ws.send(

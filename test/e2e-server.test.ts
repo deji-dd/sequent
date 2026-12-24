@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it } from 'bun:test';
 
 import { app, ready } from '../src/index';
+import { authedRequest } from './support/helpers';
 
 describe('Sequent Elysia API Server (E2E)', () => {
   beforeAll(async () => {
@@ -9,7 +10,7 @@ describe('Sequent Elysia API Server (E2E)', () => {
   });
 
   it('should return health status', async () => {
-    const res = await app.handle(new Request('http://localhost:3003/api/health'));
+    const res = await app.handle(authedRequest('/api/health'));
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.status).toBe('ok');
@@ -18,7 +19,7 @@ describe('Sequent Elysia API Server (E2E)', () => {
   });
 
   it('should list pre-seeded workflow definitions', async () => {
-    const res = await app.handle(new Request('http://localhost:3003/api/workflows'));
+    const res = await app.handle(authedRequest('/api/workflows'));
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(Array.isArray(body)).toBe(true);
@@ -28,7 +29,7 @@ describe('Sequent Elysia API Server (E2E)', () => {
 
   it('should trigger workflow execution and append events', async () => {
     const triggerRes = await app.handle(
-      new Request('http://localhost:3003/api/workflows/fencing_zombie_demo/trigger', {
+      authedRequest('/api/workflows/fencing_zombie_demo/trigger', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ input: { test: true } }),
@@ -43,7 +44,7 @@ describe('Sequent Elysia API Server (E2E)', () => {
     await new Promise((r) => setTimeout(r, 300));
 
     const eventsRes = await app.handle(
-      new Request(`http://localhost:3003/api/executions/${triggerBody.executionId}/events`)
+      authedRequest(`/api/executions/${triggerBody.executionId}/events`)
     );
     expect(eventsRes.status).toBe(200);
     const events = await eventsRes.json();
@@ -53,9 +54,7 @@ describe('Sequent Elysia API Server (E2E)', () => {
 
     // Test Time-Travel Endpoint
     const ttRes = await app.handle(
-      new Request(
-        `http://localhost:3003/api/executions/${triggerBody.executionId}/time-travel?sequenceId=1`
-      )
+      authedRequest(`/api/executions/${triggerBody.executionId}/time-travel?sequenceId=1`)
     );
     expect(ttRes.status).toBe(200);
     const ttData = await ttRes.json();
@@ -71,7 +70,7 @@ describe('Sequent Elysia API Server (E2E)', () => {
     };
 
     const triggerRes = await app.handle(
-      new Request('http://localhost:3003/api/workflows/fencing_zombie_demo/trigger', {
+      authedRequest('/api/workflows/fencing_zombie_demo/trigger', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -85,7 +84,7 @@ describe('Sequent Elysia API Server (E2E)', () => {
     const execId = triggerData.executionId;
 
     // 2. Fetch specific execution
-    const getRes = await app.handle(new Request(`http://localhost:3003/api/executions/${execId}`));
+    const getRes = await app.handle(authedRequest(`/api/executions/${execId}`));
     expect(getRes.status).toBe(200);
     const execRecord = await getRes.json();
     expect(execRecord.id).toBe(execId);
@@ -94,7 +93,7 @@ describe('Sequent Elysia API Server (E2E)', () => {
 
     // 3. List historical executions with filter
     const listRes = await app.handle(
-      new Request('http://localhost:3003/api/executions?workflowDefinitionId=fencing_zombie_demo')
+      authedRequest('/api/executions?workflowDefinitionId=fencing_zombie_demo')
     );
     expect(listRes.status).toBe(200);
     const list = await listRes.json();

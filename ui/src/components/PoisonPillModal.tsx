@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 
+import { apiFetch } from '../lib/auth';
 import { cn, formatTime } from '../lib/utils';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
@@ -47,7 +48,7 @@ export function PoisonPillModal({ open, onOpenChange }: PoisonPillModalProps) {
   const fetchItems = async () => {
     setIsLoading(true);
     try {
-      const res = await fetch('/api/poison-pill');
+      const res = await apiFetch('/api/poison-pill');
       if (res.ok) {
         const data = await res.json();
         setItems(data);
@@ -69,7 +70,7 @@ export function PoisonPillModal({ open, onOpenChange }: PoisonPillModalProps) {
   const handleResolve = async (id: string, action: 'RESOLVED' | 'SKIPPED') => {
     setResolvingId(id);
     try {
-      const res = await fetch(`/api/poison-pill/${id}/resolve`, {
+      const res = await apiFetch(`/api/poison-pill/${id}/resolve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action }),

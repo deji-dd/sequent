@@ -4,3 +4,6 @@ singleQuote = true
 semi = true
 trailingComma = "es5"
 sortImports = true
+
+[test]
+preload = ["./test/support/preload.ts"]

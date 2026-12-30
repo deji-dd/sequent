@@ -101,7 +101,16 @@ bun run start
 bun run db:migrate
 ```
 
-Migrations are ordered and idempotent. The migration that installs the unique `(workflow_execution_id, sequence_id)` index also repairs duplicate sequence IDs left by older builds, and collapses duplicate pending poison-pill rows.
+The SQL files in [`drizzle/`](drizzle) are the single source of truth for schema
+changes. `bun run db:migrate` runs the official Drizzle migrator, and the same
+migrator runs during application boot. Existing databases created by the old
+in-code migration list are baselined automatically (versions 1 and 2 map to
+Drizzle journal entries 0 and 1), so only newer migrations execute.
+
+To add a schema change: edit `src/db/schema.ts`, run `bun run db:generate`, and
+review the generated SQL. Migration 0002 installs foreign keys, CHECK
+constraints, and the query indexes used by the repository. Child rows that are
+already orphaned are removed before the foreign keys are added.
 
 ### 6. Tests, type checking, and formatting
 
@@ -122,14 +131,51 @@ TEST_DATABASE_URL=postgres://sequent_user:...@localhost:5432/sequent_db bun run 
 
 ## Configuration
 
-| Variable                      | Purpose                                                                                  |
-| ----------------------------- | ---------------------------------------------------------------------------------------- |
-| `PORT`                        | API port (default `3003`)                                                                |
-| `SEQUENT_API_TOKEN`           | **Required.** Shared bearer token for all `/api/*` routes and `/ws`; unset = fail closed |
-| `POSTGRES_*` / `DATABASE_URL` | PostgreSQL connection; without them the engine uses in-memory persistence in development |
-| `CORS_ORIGIN`                 | Comma-separated allowed origins; unset is permissive for local development               |
-| `EXECUTION_RETENTION_MS`      | How long terminal executions stay in memory for inspection (default `60000`)             |
-| `MAX_TRACKED_EXECUTIONS`      | Cap on in-memory execution records (default `200`)                                       |
+| Variable                             | Purpose                                                                                       |
+| ------------------------------------ | --------------------------------------------------------------------------------------------- |
+| `PORT`                               | API port (default `3003`)                                                                     |
+| `SEQUENT_API_TOKEN`                  | **Required.** Shared bearer token for all `/api/*` routes and `/ws`; unset = fail closed      |
+| `POSTGRES_*` / `DATABASE_URL`        | PostgreSQL connection; without them the engine uses in-memory persistence in development      |
+| `SEQUENT_PERSISTENCE`                | Set `memory` to force in-memory mode (the test suite does this). A `DATABASE_URL` still wins  |
+| `WORKFLOW_HISTORY_RETENTION_DAYS`    | Delete terminal DB executions older than this many days (unset/`0` = keep forever)            |
+| `WORKFLOW_HISTORY_SWEEP_INTERVAL_MS` | Retention sweep interval (default `3600000`, minimum `60000`)                                 |
+| `DB_STATEMENT_TIMEOUT_MS`            | Server-side per-statement timeout for every pooled connection (default `30000`, `0` disables) |
+| `DB_LOCK_TIMEOUT_MS`                 | Server-side lock wait timeout (default `5000`, `0` disables)                                  |
+| `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS`  | Abort sessions idle inside a transaction (default `60000`, `0` disables)                      |
+| `DB_CONNECT_ATTEMPTS`                | Startup connection attempts before production boot fails (default `5`)                        |
+| `DB_CONNECT_RETRY_MS`                | Initial backoff between startup attempts, capped at `5000` (default `300`)                    |
+| `DB_RETRY_COOLDOWN_MS`               | Minimum time between retries after a failed connection (default `2000`)                       |
+| `CORS_ORIGIN`                        | Comma-separated allowed origins; unset is permissive for local development                    |
+| `EXECUTION_RETENTION_MS`             | How long terminal executions stay in memory for inspection (default `60000`)                  |
+| `MAX_TRACKED_EXECUTIONS`             | Cap on in-memory execution records (default `200`)                                            |
+
+---
+
+## Database Integrity, Timeouts & Retention
+
+- **Foreign keys**: `workflow_executions` references `workflow_definitions`
+  (`RESTRICT`); `event_log`, `worker_leases`, and `poison_pill_queue` reference
+  `workflow_executions` with `ON DELETE CASCADE`.
+- **CHECK constraints** cover the three status columns, numeric invariants, and
+  the status/`resolved_at` and `completed_at` relationships.
+- **Query indexes** cover the execution-list filters/orderings, definition
+  listing, active leases, poison-pill listing, and retention cutoff. Legacy
+  duplicate indexes are dropped by migration 0002.
+- **Retention**: in-memory eviction is controlled by `EXECUTION_RETENTION_MS`.
+  Durable history is kept indefinitely unless `WORKFLOW_HISTORY_RETENTION_DAYS`
+  is set; terminal `COMPLETED`/`FAILED`/`CANCELLED` executions older than the
+  cutoff are deleted together with their children. `POISON_PILL_BLOCKED` is
+  retained because it still awaits an operator decision.
+- **Timeouts**: every Postgres connection sets `statement_timeout`,
+  `lock_timeout`, and `idle_in_transaction_session_timeout`, so a stuck query
+  cannot hold a pool slot forever. Use `DB_STATEMENT_TIMEOUT_MS=0` for a
+  long-running migration if needed.
+- **Health**: `/api/health` returns `503` with `ready:false` when a configured
+  database is unavailable. Intentional development in-memory mode remains
+  `ready:true` with `persistence:"memory"`. Production does not silently fall
+  back to memory: startup retries and then fails if PostgreSQL is unreachable.
+- **Migrations** run on boot and via `bun run db:migrate`; `drizzle/` is copied
+  into the production image for that reason.
 
 ---
 

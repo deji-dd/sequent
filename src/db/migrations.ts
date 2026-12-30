@@ -1,162 +1,112 @@
 /**
- * Ordered, idempotent schema migrations. The app bootstraps these before it starts
- * accepting requests; `db:migrate` applies the same list explicitly.
+ * Drizzle migrations are the single source of truth for schema changes.
  *
- * Migration 2 repairs databases created by the old runtime DDL: it renumbers any
- * duplicate event sequence IDs, then installs the uniqueness constraint that makes
- * the append path safe.
+ * Older builds applied an in-code `MIGRATIONS` array and recorded versions in
+ * `schema_migrations`. Those two migrations describe exactly the same schema as
+ * Drizzle journal entries 0 and 1, so an existing database is baselined in
+ * Drizzle's journal and only genuinely new migrations are executed. Fresh
+ * databases just run the complete Drizzle journal.
+ *
+ * `db:migrate` and application boot both call this function.
  */
-export interface Migration {
-  version: number;
-  name: string;
-  statements: string[];
+import path from 'node:path';
+
+import { readMigrationFiles } from 'drizzle-orm/migrator';
+import { drizzle } from 'drizzle-orm/postgres-js';
+import { migrate } from 'drizzle-orm/postgres-js/migrator';
+
+const MIGRATIONS_FOLDER = path.resolve(import.meta.dir, '../../drizzle');
+
+/** Legacy in-code version -> Drizzle journal index. */
+const LEGACY_VERSION_TO_JOURNAL_INDEX: Record<number, number> = {
+  1: 0, // initial_schema      == 0000_kind_risque
+  2: 1, // event uniqueness    == 0001_strange_scorpion
+};
+
+async function relationExists(client: any, qualifiedName: string): Promise<boolean> {
+  const rows = await client.unsafe(`SELECT to_regclass('${qualifiedName}') AS name`);
+  return Boolean(rows[0]?.name);
 }
 
-const INITIAL_SCHEMA: string[] = [
-  `CREATE TABLE IF NOT EXISTS "workflow_definitions" (
-    "id" text PRIMARY KEY,
-    "name" text NOT NULL,
-    "description" text,
-    "version" integer DEFAULT 1 NOT NULL,
-    "definition" jsonb NOT NULL,
-    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
-    "updated_at" timestamp with time zone DEFAULT now() NOT NULL
-  );`,
-  `CREATE TABLE IF NOT EXISTS "workflow_executions" (
-    "id" text PRIMARY KEY,
-    "workflow_definition_id" text NOT NULL,
-    "status" text NOT NULL,
-    "current_sequence_id" integer DEFAULT 0 NOT NULL,
-    "active_fencing_token" integer DEFAULT 0 NOT NULL,
-    "input_payload" jsonb NOT NULL,
-    "output_payload" jsonb,
-    "context_state" jsonb DEFAULT '{}'::jsonb NOT NULL,
-    "node_states" jsonb DEFAULT '{}'::jsonb NOT NULL,
-    "chaos_config" jsonb,
-    "error" text,
-    "started_at" timestamp with time zone NOT NULL,
-    "completed_at" timestamp with time zone,
-    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
-    "updated_at" timestamp with time zone DEFAULT now() NOT NULL
-  );`,
-  `CREATE TABLE IF NOT EXISTS "event_log" (
-    "id" text PRIMARY KEY,
-    "workflow_execution_id" text NOT NULL,
-    "sequence_id" integer NOT NULL,
-    "node_id" text,
-    "event_type" text NOT NULL,
-    "payload" jsonb NOT NULL,
-    "metadata" jsonb NOT NULL,
-    "created_at" timestamp with time zone DEFAULT now() NOT NULL
-  );`,
-  `CREATE TABLE IF NOT EXISTS "worker_leases" (
-    "id" text PRIMARY KEY,
-    "workflow_execution_id" text NOT NULL,
-    "node_id" text NOT NULL,
-    "worker_id" text NOT NULL,
-    "fencing_token" integer NOT NULL,
-    "ttl_ms" integer NOT NULL,
-    "status" text DEFAULT 'active' NOT NULL,
-    "acquired_at" timestamp with time zone NOT NULL,
-    "expires_at" timestamp with time zone NOT NULL,
-    "updated_at" timestamp with time zone DEFAULT now() NOT NULL
-  );`,
-  `CREATE TABLE IF NOT EXISTS "poison_pill_queue" (
-    "id" text PRIMARY KEY,
-    "workflow_execution_id" text NOT NULL,
-    "node_id" text NOT NULL,
-    "activity_type" text NOT NULL,
-    "compensation_type" text NOT NULL,
-    "attempts" integer NOT NULL,
-    "last_error" text NOT NULL,
-    "payload" jsonb NOT NULL,
-    "status" text DEFAULT 'PENDING' NOT NULL,
-    "blocked_at" timestamp with time zone DEFAULT now() NOT NULL,
-    "resolved_at" timestamp with time zone
-  );`,
-];
-
-export const MIGRATIONS: Migration[] = [
-  {
-    version: 1,
-    name: 'initial_schema',
-    statements: INITIAL_SCHEMA,
-  },
-  {
-    version: 2,
-    name: 'event_sequence_uniqueness_and_indexes',
-    statements: [
-      // Repair duplicate sequence IDs created by the old SELECT-max + INSERT path.
-      `WITH ranked AS (
-        SELECT "id",
-               row_number() OVER (
-                 PARTITION BY "workflow_execution_id"
-                 ORDER BY "sequence_id" ASC, "created_at" ASC, "id" ASC
-               ) AS rn
-        FROM "event_log"
-      )
-      UPDATE "event_log" SET "sequence_id" = ranked.rn
-      FROM ranked
-      WHERE "event_log"."id" = ranked."id";`,
-      `UPDATE "workflow_executions" e
-       SET "current_sequence_id" = COALESCE(
-         (SELECT MAX(ev."sequence_id") FROM "event_log" ev WHERE ev."workflow_execution_id" = e."id"),
-         0
-       );`,
-      // Collapse duplicate pending poison pills before adding the partial unique index.
-      `DELETE FROM "poison_pill_queue" p
-       USING "poison_pill_queue" q
-       WHERE p."status" = 'PENDING'
-         AND q."status" = 'PENDING'
-         AND p."workflow_execution_id" = q."workflow_execution_id"
-         AND p."node_id" = q."node_id"
-         AND p."id" > q."id";`,
-      `CREATE UNIQUE INDEX IF NOT EXISTS "idx_event_log_exec_seq_unique"
-       ON "event_log" ("workflow_execution_id", "sequence_id");`,
-      `CREATE UNIQUE INDEX IF NOT EXISTS "idx_poison_pill_pending_unique"
-       ON "poison_pill_queue" ("workflow_execution_id", "node_id")
-       WHERE "status" = 'PENDING';`,
-      `CREATE INDEX IF NOT EXISTS "idx_worker_leases_expires"
-       ON "worker_leases" ("expires_at");`,
-      `CREATE INDEX IF NOT EXISTS "idx_poison_pill_status"
-       ON "poison_pill_queue" ("status");`,
-      `CREATE INDEX IF NOT EXISTS "idx_executions_status"
-       ON "workflow_executions" ("status");`,
-      `ALTER TABLE "workflow_executions" ADD COLUMN IF NOT EXISTS "chaos_config" jsonb;`,
-    ],
-  },
-];
+async function readAppliedTimestamps(client: any): Promise<Set<number>> {
+  if (!(await relationExists(client, 'drizzle.__drizzle_migrations'))) return new Set<number>();
+  const rows = await client.unsafe(
+    `SELECT "created_at" FROM drizzle.__drizzle_migrations ORDER BY "created_at" ASC`
+  );
+  return new Set<number>(
+    (rows as Array<{ created_at: string | number | bigint }>).map((row) => Number(row.created_at))
+  );
+}
 
 /**
- * Applies all pending migrations. `client` is a postgres-js client (typed loosely to
- * avoid importing driver internals into the migration module).
+ * Translate the legacy `schema_migrations` bookkeeping into Drizzle journal
+ * rows once, so the official migrator can take over without re-running DDL.
  */
-export async function applyMigrations(client: any): Promise<number[]> {
+async function baselineLegacyState(
+  client: any,
+  migrations: ReturnType<typeof readMigrationFiles>
+): Promise<void> {
+  if (!(await relationExists(client, 'public.schema_migrations'))) return;
+
+  const legacyRows = await client.unsafe(
+    `SELECT "version" FROM "schema_migrations" ORDER BY "version" ASC`
+  );
+  if (legacyRows.length === 0) return;
+
+  // Never touch a journal that Drizzle has already written to.
+  if ((await readAppliedTimestamps(client)).size > 0) return;
+
+  const highestLegacyVersion = Math.max(
+    ...(legacyRows as Array<{ version: number }>).map((row) => Number(row.version))
+  );
+  const highestJournalIndex = LEGACY_VERSION_TO_JOURNAL_INDEX[highestLegacyVersion];
+  if (highestJournalIndex === undefined) {
+    throw new Error(
+      `[Sequent Migrate] Unknown legacy schema_migrations version ${highestLegacyVersion}; refusing to guess a Drizzle baseline.`
+    );
+  }
+
+  await client.unsafe(`CREATE SCHEMA IF NOT EXISTS "drizzle"`);
   await client.unsafe(`
-    CREATE TABLE IF NOT EXISTS "schema_migrations" (
-      "version" integer PRIMARY KEY,
-      "name" text NOT NULL,
-      "applied_at" timestamp with time zone DEFAULT now() NOT NULL
+    CREATE TABLE IF NOT EXISTS "drizzle"."__drizzle_migrations" (
+      "id" SERIAL PRIMARY KEY,
+      "hash" text NOT NULL,
+      "created_at" bigint
     );
   `);
 
-  const rows = await client.unsafe(`SELECT "version" FROM "schema_migrations"`);
-  const applied = new Set<number>(
-    (rows as Array<{ version: number }>).map((row) => Number(row.version))
-  );
-
-  const newlyApplied: number[] = [];
-  for (const migration of MIGRATIONS) {
-    if (applied.has(migration.version)) continue;
-    for (const statement of migration.statements) {
-      await client.unsafe(statement);
+  for (let index = 0; index <= highestJournalIndex; index++) {
+    const migration = migrations[index];
+    if (!migration) {
+      throw new Error(
+        `[Sequent Migrate] Legacy migration baseline index ${index} has no matching Drizzle migration file.`
+      );
     }
     await client.unsafe(
-      `INSERT INTO "schema_migrations" ("version", "name") VALUES ($1, $2) ON CONFLICT ("version") DO NOTHING`,
-      [migration.version, migration.name]
+      `INSERT INTO "drizzle"."__drizzle_migrations" ("hash", "created_at") VALUES ($1, $2)`,
+      [migration.hash, migration.folderMillis]
     );
-    newlyApplied.push(migration.version);
   }
 
-  return newlyApplied;
+  console.log(
+    `[Sequent Migrate] Baselined legacy schema_migrations (v${highestLegacyVersion}) onto ${highestJournalIndex + 1} Drizzle migration(s).`
+  );
+}
+
+/**
+ * Applies all pending Drizzle migrations. Returns the indexes (into the Drizzle
+ * journal) that were executed during this call.
+ */
+export async function applyMigrations(client: any): Promise<number[]> {
+  const migrations = readMigrationFiles({ migrationsFolder: MIGRATIONS_FOLDER });
+  await baselineLegacyState(client, migrations);
+
+  const appliedBefore = await readAppliedTimestamps(client);
+  await migrate(drizzle(client), { migrationsFolder: MIGRATIONS_FOLDER });
+  const appliedAfter = await readAppliedTimestamps(client);
+
+  return migrations
+    .map((migration, index) => ({ index, when: migration.folderMillis }))
+    .filter(({ when }) => appliedAfter.has(when) && !appliedBefore.has(when))
+    .map(({ index }) => index);
 }

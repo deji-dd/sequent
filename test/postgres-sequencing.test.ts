@@ -11,12 +11,18 @@ const maybeDescribe = testDatabaseUrl ? describe : describe.skip;
 
 maybeDescribe('Postgres event sequencing and fencing', () => {
   it('allocates unique/contiguous sequence ids under concurrent appends and validates fences', async () => {
+    const previousDatabaseUrl = process.env.DATABASE_URL;
+    const previousPersistence = process.env.SEQUENT_PERSISTENCE;
     process.env.DATABASE_URL = testDatabaseUrl;
+    process.env.SEQUENT_PERSISTENCE = 'postgres';
 
     const { initDb, isDbConnected, closeDb } = await import('../src/db/index');
     const { workflowRepository } = await import('../src/db/repository');
     const { leaseManager } = await import('../src/core/lease-manager');
 
+    // The default suite forces in-memory mode in preload; reset whatever module
+    // state that produced before opting into the real test database.
+    await closeDb();
     await initDb();
     if (!isDbConnected()) {
       throw new Error('TEST_DATABASE_URL was set but the database connection failed');
@@ -95,6 +101,10 @@ maybeDescribe('Postgres event sequencing and fencing', () => {
       await sql`DELETE FROM workflow_executions WHERE id = ${executionId}`;
       await sql`DELETE FROM workflow_definitions WHERE id = ${definitionId}`;
       await sql.end();
+      if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = previousDatabaseUrl;
+      if (previousPersistence === undefined) delete process.env.SEQUENT_PERSISTENCE;
+      else process.env.SEQUENT_PERSISTENCE = previousPersistence;
     }
   }, 30000);
 });

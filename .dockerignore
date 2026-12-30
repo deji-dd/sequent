@@ -8,6 +8,5 @@ dist
 *.log
 *.tsbuildinfo
 .DS_Store
-drizzle
 test
 scripts

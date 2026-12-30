@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, inArray, lte, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, lt, lte, sql } from 'drizzle-orm';
 
 import { FencingTokenMismatchError } from '../core/errors';
 import type {
@@ -18,6 +18,11 @@ export interface ExecutionFilterOptions {
   offset?: number;
   workflowDefinitionId?: string;
   status?: WorkflowStatus;
+}
+
+export interface EventLogQueryOptions {
+  afterSequence?: number;
+  limit?: number;
 }
 
 export interface IWorkflowRepository {
@@ -53,8 +58,11 @@ export interface IWorkflowRepository {
   getUnfinalizedExecutions(): Promise<any[]>;
 
   appendEvent(event: EventAppendInput): Promise<EventRecord>;
-  getEventLog(executionId: string): Promise<EventRecord[]>;
+  getEventLog(executionId: string, options?: EventLogQueryOptions): Promise<EventRecord[]>;
   getEventsUpToSequence(executionId: string, maxSequenceId: number): Promise<EventRecord[]>;
+
+  /** Explicit retention: removes terminal executions completed before `cutoff`. */
+  deleteTerminalExecutionsBefore(cutoff: Date): Promise<number>;
 
   addPoisonPill(item: Omit<PoisonPillItem, 'id' | 'blockedAt'>): Promise<PoisonPillItem>;
   listPoisonPillItems(): Promise<PoisonPillItem[]>;
@@ -212,13 +220,44 @@ class InMemoryWorkflowRepository implements IWorkflowRepository {
     return record;
   }
 
-  async getEventLog(executionId: string): Promise<EventRecord[]> {
-    return this.eventLogs.get(executionId) || [];
+  async getEventLog(executionId: string, options?: EventLogQueryOptions): Promise<EventRecord[]> {
+    let logs = this.eventLogs.get(executionId) || [];
+    if (options?.afterSequence !== undefined) {
+      logs = logs.filter((event) => event.sequenceId > options.afterSequence!);
+    }
+    if (options?.limit !== undefined) {
+      logs = logs.slice(0, Math.max(0, options.limit));
+    }
+    return logs;
   }
 
   async getEventsUpToSequence(executionId: string, maxSequenceId: number): Promise<EventRecord[]> {
     const logs = this.eventLogs.get(executionId) || [];
     return logs.filter((e) => e.sequenceId <= maxSequenceId);
+  }
+
+  async deleteTerminalExecutionsBefore(cutoff: Date): Promise<number> {
+    let deleted = 0;
+    for (const [id, execution] of this.executions) {
+      if (!['COMPLETED', 'FAILED', 'CANCELLED'].includes(execution.status)) continue;
+      const completedAt = execution.completedAt ? new Date(execution.completedAt) : null;
+      if (!completedAt || completedAt >= cutoff) continue;
+
+      this.executions.delete(id);
+      this.eventLogs.delete(id);
+      this.sequenceCounters.delete(id);
+      for (const [key, lease] of this.leases) {
+        if (lease.workflowExecutionId === id) this.leases.delete(key);
+      }
+      for (const [key, pill] of this.poisonPillQueue) {
+        if (pill.workflowExecutionId === id) this.poisonPillQueue.delete(key);
+      }
+      for (const key of this.fencingCounters.keys()) {
+        if (key.startsWith(`${id}:`)) this.fencingCounters.delete(key);
+      }
+      deleted++;
+    }
+    return deleted;
   }
 
   async addPoisonPill(item: Omit<PoisonPillItem, 'id' | 'blockedAt'>): Promise<PoisonPillItem> {
@@ -603,15 +642,22 @@ class PostgresWorkflowRepository implements IWorkflowRepository {
     });
   }
 
-  async getEventLog(executionId: string): Promise<EventRecord[]> {
+  async getEventLog(executionId: string, options?: EventLogQueryOptions): Promise<EventRecord[]> {
     const db = await getDb();
-    if (!db || !isDbConnected()) return this.memFallback.getEventLog(executionId);
+    if (!db || !isDbConnected()) return this.memFallback.getEventLog(executionId, options);
 
-    const rows = await db
+    const conditions = [eq(schema.eventLogTable.workflowExecutionId, executionId)];
+    if (options?.afterSequence !== undefined) {
+      conditions.push(gt(schema.eventLogTable.sequenceId, options.afterSequence));
+    }
+
+    const base = db
       .select()
       .from(schema.eventLogTable)
-      .where(eq(schema.eventLogTable.workflowExecutionId, executionId))
+      .where(and(...conditions))
       .orderBy(asc(schema.eventLogTable.sequenceId));
+    const rows =
+      options?.limit !== undefined ? await base.limit(Math.max(0, options.limit)) : await base;
 
     return rows.map((r) => this.mapEventRow(r));
   }
@@ -633,6 +679,23 @@ class PostgresWorkflowRepository implements IWorkflowRepository {
       .orderBy(asc(schema.eventLogTable.sequenceId));
 
     return rows.map((r) => this.mapEventRow(r));
+  }
+
+  async deleteTerminalExecutionsBefore(cutoff: Date): Promise<number> {
+    const db = await getDb();
+    if (!db || !isDbConnected()) return this.memFallback.deleteTerminalExecutionsBefore(cutoff);
+
+    const deleted = await db
+      .delete(schema.workflowExecutionsTable)
+      .where(
+        and(
+          inArray(schema.workflowExecutionsTable.status, ['COMPLETED', 'FAILED', 'CANCELLED']),
+          lt(schema.workflowExecutionsTable.completedAt, cutoff)
+        )
+      )
+      .returning({ id: schema.workflowExecutionsTable.id });
+
+    return deleted.length;
   }
 
   async addPoisonPill(item: Omit<PoisonPillItem, 'id' | 'blockedAt'>): Promise<PoisonPillItem> {

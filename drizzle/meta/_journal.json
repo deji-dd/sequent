@@ -15,6 +15,13 @@
       "when": 1792391771489,
       "tag": "0001_strange_scorpion",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798665786599,
+      "tag": "0002_db_integrity_and_query_indexes",
+      "breakpoints": true
     }
   ]
 }

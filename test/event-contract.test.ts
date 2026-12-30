@@ -48,6 +48,13 @@ describe('Event store contract', () => {
 
     const upToThree = await workflowRepository.getEventsUpToSequence(executionId, 3);
     expect(upToThree.map((event) => event.sequenceId)).toEqual([1, 2, 3]);
+
+    // The API's polling window is pushed into the repository query.
+    const window = await workflowRepository.getEventLog(executionId, {
+      afterSequence: 2,
+      limit: 2,
+    });
+    expect(window.map((event) => event.sequenceId)).toEqual([3, 4]);
   });
 
   it('rejects a stale fencing token at commit time', async () => {
@@ -123,5 +130,37 @@ describe('Event store contract', () => {
     // A second transition is rejected; only PENDING items can be resolved.
     expect(await workflowRepository.resolvePoisonPill(pill.id, 'SKIPPED')).toBeNull();
     expect(await workflowRepository.resolvePoisonPill('missing', 'SKIPPED')).toBeNull();
+  });
+
+  it('only purges terminal executions older than an explicit retention cutoff', async () => {
+    const oldId = await createExecution('retention_old');
+    await workflowRepository.appendEvent({
+      workflowExecutionId: oldId,
+      eventType: 'ActivityFailed',
+      payload: {},
+      metadata: { timestamp: Date.now() },
+    });
+    await workflowRepository.updateExecution(oldId, {
+      status: 'COMPLETED',
+      completedAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
+    });
+
+    const freshId = await createExecution('retention_fresh');
+    await workflowRepository.updateExecution(freshId, {
+      status: 'COMPLETED',
+      completedAt: new Date(),
+    });
+
+    const blockedId = await createExecution('retention_blocked');
+    await workflowRepository.updateExecution(blockedId, { status: 'POISON_PILL_BLOCKED' });
+
+    const cutoff = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000);
+    expect(await workflowRepository.deleteTerminalExecutionsBefore(cutoff)).toBeGreaterThanOrEqual(
+      1
+    );
+    expect(await workflowRepository.getExecution(oldId)).toBeNull();
+    expect(await workflowRepository.getEventLog(oldId)).toEqual([]);
+    expect(await workflowRepository.getExecution(freshId)).not.toBeNull();
+    expect(await workflowRepository.getExecution(blockedId)).not.toBeNull();
   });
 });

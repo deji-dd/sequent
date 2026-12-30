@@ -15,13 +15,35 @@ import { projectEvents } from './core/replay';
 import { telemetryBroadcaster } from './core/telemetry';
 import type { ChaosConfig, WorkflowDefinition } from './core/types';
 import { parseWsAuthProtocolHeader } from './core/ws-auth-protocol';
-import { closeDb, initDb, isDbConnected, pingDb } from './db';
+import { closeDb, getDbStatus, initDb, isDbConnected, pingDb } from './db';
 import { workflowRepository } from './db/repository';
+import { startRetentionSweeper } from './db/retention';
 
 const PORT = Number(process.env.PORT || 3003);
 const DIST_DIR = path.resolve(import.meta.dir, '../dist');
 
 let bootCompleted = false;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Startup connection attempts with capped exponential backoff. A failed initDb
+ * is retryable (it is not latched); production fails the boot instead of
+ * silently serving from the in-memory fallback.
+ */
+async function connectWithRetry(): Promise<boolean> {
+  const attempts = Math.max(1, Number(process.env.DB_CONNECT_ATTEMPTS || 5));
+  const retryMs = Math.max(0, Number(process.env.DB_CONNECT_RETRY_MS || 300));
+
+  for (let attempt = 1; ; attempt++) {
+    if (await initDb(true)) return true;
+    if (getDbStatus().mode === 'memory') return false;
+    if (attempt >= attempts) return false;
+    await sleep(Math.min(retryMs * 2 ** (attempt - 1), 5_000));
+  }
+}
 
 function isObject(value: unknown): value is Record<string, any> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -75,18 +97,21 @@ function validateChaosConfig(
  * without starting a real listener.
  */
 export async function bootstrap(): Promise<void> {
-  try {
-    await initDb();
-    for (const preset of PRESET_WORKFLOWS) {
-      await workflowRepository.saveDefinition(preset);
-    }
-    // Boot crash recovery for unfinalized workflows
-    await CrashRecoveryCoordinator.recoverUnfinalizedWorkflows();
-  } catch (err) {
-    console.error('[Sequent Boot] Error initializing database or presets:', err);
-  } finally {
-    bootCompleted = true;
+  const connected = await connectWithRetry();
+  if (!connected && getDbStatus().mode !== 'memory') {
+    throw new Error(
+      `[Sequent Boot] PostgreSQL is configured but unavailable: ${
+        getDbStatus().lastError || 'unknown error'
+      }`
+    );
   }
+  for (const preset of PRESET_WORKFLOWS) {
+    await workflowRepository.saveDefinition(preset);
+  }
+  // Boot crash recovery for unfinalized workflows
+  await CrashRecoveryCoordinator.recoverUnfinalizedWorkflows();
+  startRetentionSweeper();
+  bootCompleted = true;
 }
 
 export const ready = bootstrap();
@@ -119,20 +144,33 @@ export const app = new Elysia()
   })
 
   // Health and System Diagnostics
-  .get('/api/health', async () => ({
-    status: 'ok',
-    service: 'sequent',
-    port: PORT,
-    timestamp: Date.now(),
-    uptime: process.uptime(),
-    ready: bootCompleted,
-    dbConnected: isDbConnected() ? await pingDb() : false,
-  }))
+  .get('/api/health', async ({ set }) => {
+    const persistence = getDbStatus();
+    const dbConnected = persistence.connected ? await pingDb() : false;
+    // In-memory is a legitimate ready state only in intentional development mode.
+    // A configured database that is disconnected makes the process not ready.
+    const persistenceReady =
+      persistence.mode === 'memory' || (persistence.mode === 'postgres' && dbConnected);
+    const ready = bootCompleted && persistenceReady;
+    if (!ready) set.status = 503;
+
+    return {
+      status: ready ? 'ok' : 'degraded',
+      service: 'sequent',
+      port: PORT,
+      timestamp: Date.now(),
+      uptime: process.uptime(),
+      ready,
+      dbConnected,
+      persistence: persistence.mode,
+    };
+  })
 
   .get('/api/stats', () => ({
     metrics: orchestrator.getMetrics(),
     activeSockets: telemetryBroadcaster.getSocketCount(),
     dbConnected: isDbConnected(),
+    persistence: getDbStatus().mode,
     timestamp: Date.now(),
   }))
 
@@ -229,19 +267,18 @@ export const app = new Elysia()
       return { error: 'Execution not found' };
     }
 
-    let events = await workflowRepository.getEventLog(params.id);
-
     const afterSequence = Number(query?.afterSequence);
-    if (Number.isFinite(afterSequence) && afterSequence > 0) {
-      events = events.filter((evt) => evt.sequenceId > afterSequence);
-    }
-
     const limitRaw = Number(query?.limit);
-    if (Number.isFinite(limitRaw) && limitRaw > 0) {
-      events = events.slice(0, Math.min(1000, Math.floor(limitRaw)));
-    }
-
-    return events;
+    // Push the polling window into the database instead of loading the whole
+    // event log and slicing it in memory.
+    return workflowRepository.getEventLog(params.id, {
+      afterSequence:
+        Number.isFinite(afterSequence) && afterSequence > 0 ? afterSequence : undefined,
+      limit:
+        Number.isFinite(limitRaw) && limitRaw > 0
+          ? Math.min(1000, Math.floor(limitRaw))
+          : undefined,
+    });
   })
 
   // Time-Travel Debugging Endpoint: Rewind graph and state to a specific sequenceId

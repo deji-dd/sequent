@@ -13,6 +13,7 @@ WORKDIR /app
 COPY tsconfig.json vite.config.ts ./
 COPY ui ./ui
 COPY src ./src
+COPY drizzle ./drizzle
 RUN bun run build
 
 # Production-only dependencies for the runtime image
@@ -34,6 +35,7 @@ COPY --from=production-dependencies /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY package.json tsconfig.json ./
 COPY src ./src
+COPY drizzle ./drizzle
 
 USER bun
 
